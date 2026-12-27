@@ -10,6 +10,8 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
+import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Input;
@@ -100,6 +102,8 @@ class WaterClutchHandler {
     private static final double V_DRAG = 0.98;          // 垂直阻力
     private static final double H_FRICTION = 0.91;      // 空中水平摩擦
     private static final int MAX_PREDICT_TICKS = 200;    // 最多往前模拟 10 秒
+    // 预测坠落距离的容错余量：宁可多放一次水，也不冒险让玩家掉血
+    private static final double FALL_SAFETY_MARGIN = 0.1;
 
     // ====== 落地前接管移动 ======
     private static final int TAKEOVER_AT_TICKS = 4;      // 距落地 ≤ 4 tick 开始接管
@@ -148,7 +152,7 @@ class WaterClutchHandler {
             x += vx; y += vy; z += vz;
             vx *= H_FRICTION; vz *= H_FRICTION;
             vy = (vy - GRAVITY) * V_DRAG;
-            if (prevY > y) fall += prevY - y;   // fallDistance 按本 tick 实际下落量累加
+            double dropped = prevY - y;                 // 本 tick 的下落量
             if (y < minY) return Landing.NONE;  // 掉出世界
 
             // 底面 4 个角点所在的方块列
@@ -182,10 +186,13 @@ class WaterClutchHandler {
                 }
             }
             // 有方块拦截就必须放水（哪怕旁边一列是水）；没有拦截、但脚底进了液体，算安全落地
+            // fallDistance 只累加到脚底实际停住的高度：落地 tick 会被顶面截停，不能按整段位移算
             if (intercept != null) {
-                return new Landing(true, false, intercept, intercept.above(), t, fall);
+                return new Landing(true, false, intercept, intercept.above(), t,
+                    fall + Math.max(0.0, prevY - topBest));
             }
             if (liquid) return Landing.SAFE;
+            fall += Math.max(0.0, dropped);
         }
         return Landing.NONE;
     }
@@ -299,11 +306,14 @@ class WaterClutchHandler {
         else if (p.isFallFlying()) skip = "elytra";
         else if (p.isInWater() || p.isInLava()) skip = "liquid";
         else if (level.dimension() == Level.NETHER) skip = "nether"; // 下界的水会蒸发
+        else if (p.onClimbable()) skip = "climbing";             // 梯子/藤蔓上：不会摔，也不符合自由落体模型
+        else if (p.hasEffect(MobEffects.SLOW_FALLING) || p.hasEffect(MobEffects.LEVITATION)) skip = "effect";
         if (skip != null) {
             endTakeover(mc, ti, skip);
             return;
         }
-        if (p.fallDistance < 2.0f) return; // not enough fall to bother predicting yet
+        // 注意：这里不再有「已下落不足 N 格就不预测」的门槛——
+        // 目标是有桶且放得了就一滴血不掉，所以从离地第一 tick 起就预测（含 3~4 格的短摔）。
 
         // Cooldown（只拦重复放水，不打断进行中的接管）
         long now = System.currentTimeMillis();
@@ -317,8 +327,8 @@ class WaterClutchHandler {
             return;
         }
 
-        // Fall damage when fallDistance > 3.0
-        if (landing.fallDist() <= 3.5) {
+        // 只要按原版公式算出来会掉血（哪怕 1 点）就放水
+        if (!willTakeFallDamage(p, landing.fallDist())) {
             endTakeover(mc, ti, "no-damage");
             return;
         }
@@ -409,6 +419,23 @@ class WaterClutchHandler {
         }
 
         lastClutchTime = now;
+    }
+
+    /**
+     * 按这个高度落地会不会摔伤。
+     *
+     * 原版公式（26.1.2 LivingEntity.calculateFallDamage 字节码核实）：
+     *   伤害 = floor((fallDistance + 1e-6 − SAFE_FALL_DISTANCE) × 倍率 × FALL_DAMAGE_MULTIPLIER)
+     * 默认 SAFE_FALL_DISTANCE = 3，且向下取整 —— 所以实际不足 4 格一滴血都不掉，
+     * 3~4 格之间放水纯属浪费桶。这里不写死默认值，直接读玩家当前的两个属性
+     * （数据包/模组/药水改了判定线也跟得上），再加 0.1 格余量覆盖模拟与浮点误差。
+     * 倍率参数只由跳跃提升等降低伤害的效果传入（<1），忽略它只会更保守，不会漏放。
+     */
+    private boolean willTakeFallDamage(LocalPlayer p, double fallDist) {
+        double power = fallDist + FALL_SAFETY_MARGIN + 1e-6
+            - p.getAttributeValue(Attributes.SAFE_FALL_DISTANCE);
+        double dmg = Math.floor(power * p.getAttributeValue(Attributes.FALL_DAMAGE_MULTIPLIER));
+        return dmg > 0;
     }
 
     /** 解除接管；没在接管时是空操作。 */
