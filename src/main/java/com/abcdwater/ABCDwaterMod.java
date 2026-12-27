@@ -272,10 +272,10 @@ class WaterClutchHandler {
             recycleTarget = belowFeet.above();
             recycleAttempts = 0;
             // 游戏内提示，跟随游戏语言（assets/abcdwater/lang/{en_us,zh_cn}.json）
-            // 26.1 起 ChatComponent.addMessage(Component) 单参重载已移除，
-            // 改用公开 API displayClientMessage（false = 聊天区，非 action bar）
-            p.displayClientMessage(Component.translatable(
-                "message.abcdwater.clutch", String.format("%.1f", accumFall)), false);
+            // 26.1 起 ChatComponent.addMessage 改为按来源拆分：
+            // addClientSystemMessage(Component) = 客户端本地系统消息（已 javap 26.1.2 client.jar 核实）
+            mc.gui.getChat().addClientSystemMessage(Component.translatable(
+                "message.abcdwater.clutch", String.format("%.1f", accumFall)));
             System.out.println("[ABCDwater] CLUTCH! predicted fall="
                 + String.format("%.2f", accumFall)
                 + " waterAt=" + recycleTarget);
