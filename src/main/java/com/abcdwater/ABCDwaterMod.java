@@ -3,6 +3,8 @@ package com.abcdwater;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.network.chat.Component;
+import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Inventory;
@@ -16,6 +18,9 @@ import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.common.NeoForge;
+
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 @Mod(ABCDwaterMod.MODID)
 public class ABCDwaterMod {
@@ -161,23 +166,49 @@ class WaterClutchHandler {
         // Next tick will apply gravity then drag, then move
         double nextMY = (mY - 0.08) * 0.98;
         double nextY = p.getY() + nextMY;
-        BlockPos nextFeet = BlockPos.containing(p.getX(), nextY, p.getZ());
-        BlockPos belowFeet = nextFeet.below();
 
-        // Will the player land next tick?
-        boolean willLand = isSolidGround(level.getBlockState(belowFeet));
-        if (!willLand && isSolidGround(level.getBlockState(nextFeet))) {
-            willLand = true;
-            belowFeet = nextFeet;
+        // ========= 碰撞检测覆盖整个碰撞箱 =========
+        // 原逻辑只检查玩家中心列（BlockPos.containing 取整）：中心列下方是水就判定
+        // 安全跳过，但身体四角可能被旁边的悬挑方块拦截——玩家实际摔在方块上却没放水。
+        // 现在检查中心 + 四角共 5 列，任意一列被实体方块拦截都会触发放水。
+        Set<BlockPos> columns = new LinkedHashSet<>();
+        columns.add(BlockPos.containing(p.getX(), 0, p.getZ()));
+        double half = p.getBbWidth() / 2.0;
+        double cx = p.getX(), cz = p.getZ();
+        double[][] corners = {
+            {cx - half, cz - half}, {cx - half, cz + half},
+            {cx + half, cz - half}, {cx + half, cz + half}
+        };
+        for (double[] c : corners) columns.add(BlockPos.containing(c[0], 0, c[1]));
+
+        boolean willLand = false;
+        boolean anyLiquid = false;
+        BlockPos belowFeet = null;  // 拦截方块（放水目标）
+        int landTopY = Integer.MIN_VALUE;
+
+        for (BlockPos col : columns) {
+            BlockPos nf = new BlockPos(col.getX(), Mth.floor(nextY), col.getZ());
+            BlockPos bf = nf.below();
+            BlockState sNf = level.getBlockState(nf);
+            BlockState sBf = level.getBlockState(bf);
+            if (isSolidGround(sBf)) {
+                // 落在 bf 顶面（高度 nf.getY()）
+                willLand = true;
+                if (nf.getY() > landTopY) { landTopY = nf.getY(); belowFeet = bf; }
+            } else if (isSolidGround(sNf)) {
+                // 身体直接撞进 nf（更高一级的拦截）
+                willLand = true;
+                if (nf.getY() + 1 > landTopY) { landTopY = nf.getY() + 1; belowFeet = nf; }
+            } else if (isSafeLanding(sNf) || isSafeLanding(sBf)) {
+                anyLiquid = true;
+            }
         }
-        if (!willLand) return;
 
-        // Is the landing spot water/lava?
-        BlockState landingState = level.getBlockState(belowFeet);
-        if (isSafeLanding(landingState)) {
-            System.out.println("[ABCDwater] Landing on liquid, skip");
+        if (!willLand) {
+            if (anyLiquid) System.out.println("[ABCDwater] Landing on liquid, skip");
             return;
         }
+        // 命中方块被拦截 → 必须放水，即使中心列是水也不跳过
 
         // Predicted fallDistance when landing:
         // fallDistance accumulates each tick: fallDistance += max(0, -next_motionY)
@@ -240,6 +271,9 @@ class WaterClutchHandler {
             // Water placed — remember where for recycling (1 block above ground)
             recycleTarget = belowFeet.above();
             recycleAttempts = 0;
+            // 游戏内提示，跟随游戏语言（assets/abcdwater/lang/{en_us,zh_cn}.json）
+            mc.gui.getChat().addMessage(Component.translatable(
+                "message.abcdwater.clutch", String.format("%.1f", accumFall)));
             System.out.println("[ABCDwater] CLUTCH! predicted fall="
                 + String.format("%.2f", accumFall)
                 + " waterAt=" + recycleTarget);
