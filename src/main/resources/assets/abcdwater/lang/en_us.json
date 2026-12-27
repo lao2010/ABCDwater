@@ -1,1 +1,1 @@
-{"itemGroup.abcdwater": "ABCDwater", "mod.abcdwater.name": "ABCDwater - Auto Water Clutch", "message.abcdwater.clutch": "§9ABCDwater§r: Auto water clutch! Predicted fall: %s blocks"}
+{"itemGroup.abcdwater":"ABCDwater","mod.abcdwater.name":"ABCDwater - Auto Water Clutch","message.abcdwater.clutch":"§9ABCDwater§r: Auto water clutch! Predicted fall: %s blocks","message.abcdwater.takeover":"§9ABCDwater§r: Movement locked! Predicted landing: %s %s %s in %s ticks","message.abcdwater.release":"§9ABCDwater§r: Movement lock released (---)"}

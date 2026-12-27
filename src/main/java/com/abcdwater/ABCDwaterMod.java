@@ -1,26 +1,31 @@
 package com.abcdwater;
 
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.screens.ChatScreen;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.player.ClientInput;
+import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.common.NeoForge;
-
-import java.util.LinkedHashSet;
-import java.util.Set;
 
 @Mod(ABCDwaterMod.MODID)
 public class ABCDwaterMod {
@@ -32,6 +37,56 @@ public class ABCDwaterMod {
     }
 }
 
+/**
+ * 接管移动用的输入替身（26.1.2 client.jar 反编译核实）。
+ *
+ * 原版链路：
+ *   LocalPlayer.aiStep():  input.tick() 读键盘 → applyInput() 用 input.getMoveVector() / input.keyPresses.jump()
+ *   LocalPlayer.tick():    把 input.keyPresses 原样发给服务器（ServerboundPlayerInputPacket）
+ * ClientInput 是普通可继承类、LocalPlayer.input 是 public 字段，
+ * 所以包一层：原键盘输入照常采样，接管期间把「本地物理用到的」和「发给服务器的」输入一起归零。
+ */
+class TakeoverInput extends ClientInput {
+    private final ClientInput delegate;
+    volatile boolean takeover;
+
+    TakeoverInput(ClientInput delegate) {
+        this.delegate = delegate;
+    }
+
+    @Override
+    public void tick() {
+        delegate.tick();
+        keyPresses = delegate.keyPresses;
+        moveVector = delegate.getMoveVector();
+        if (takeover) {
+            keyPresses = Input.EMPTY;
+            moveVector = Vec2.ZERO;
+        }
+    }
+
+    @Override
+    public Vec2 getMoveVector() {
+        return takeover ? Vec2.ZERO : super.getMoveVector();
+    }
+
+    @Override
+    public boolean hasForwardImpulse() {
+        return !takeover && super.hasForwardImpulse();
+    }
+
+    @Override
+    public void makeJump() {
+        if (!takeover) delegate.makeJump();
+    }
+}
+
+/** 一次落点预测的结果。ticks = 还有多少 tick 落地（1 = 下一 tick 落地）。 */
+record Landing(boolean found, boolean safe, BlockPos intercept, BlockPos waterPos, int ticks, double fallDist) {
+    static final Landing NONE = new Landing(false, false, null, null, -1, 0);
+    static final Landing SAFE = new Landing(true, true, null, null, -1, 0);
+}
+
 class WaterClutchHandler {
     private static final long CLUTCH_COOLDOWN_MS = 800;
     private long lastClutchTime = 0;
@@ -40,9 +95,20 @@ class WaterClutchHandler {
     private BlockPos recycleTarget = null;
     private int recycleAttempts = 0;
 
-    private boolean isSolidGround(BlockState state) {
-        return !state.isAir() && !state.canBeReplaced();
-    }
+    // ====== 落点预测（按原版 travelInAir 的顺序，见 predictLanding 注释）======
+    private static final double GRAVITY = 0.08;          // Player 默认重力/tick²
+    private static final double V_DRAG = 0.98;          // 垂直阻力
+    private static final double H_FRICTION = 0.91;      // 空中水平摩擦
+    private static final int MAX_PREDICT_TICKS = 200;    // 最多往前模拟 10 秒
+
+    // ====== 落地前接管移动 ======
+    private static final int TAKEOVER_AT_TICKS = 4;      // 距落地 ≤ 4 tick 开始接管
+    private static final int TAKEOVER_RELEASE_TICKS = 8; // 落点又变远（> 8 tick）就解除
+    private static final int TAKEOVER_MAX_TICKS = 12;    // 兜底：最多接管 12 tick，防止锁死
+    private static final String RELEASE_CHAT_TEXT = "---";
+    private boolean takeover = false;
+    private int takeoverTicks = 0;
+
     private boolean isWaterBlock(BlockState state) {
         var b = state.getBlock();
         return b == Blocks.WATER || b == Blocks.BUBBLE_COLUMN;
@@ -55,11 +121,82 @@ class WaterClutchHandler {
     }
 
     /**
-     * Simulate one tick of entity motion to predict where the player will land.
-     * Minecraft physics: gravity = 0.08/tick², drag = 0.98 vertical, 0.91 horizontal.
+     * 用碰撞箱底面的 4 个角点做落点判定。
+     *
+     * 玩家碰撞箱宽 = getBbWidth()（默认 0.6），底面 4 个角点：
+     *   (x ± w/2, y, z ± w/2)，floor 后落在 1~4 个方块列里。
+     * 玩家下落时，哪个方块列的碰撞体顶面先托住脚底，就是「拦截方块」。
+     * 几个列同时拦截（顶面等高）时任意取一个 —— 这里取离玩家中心最近的那个。
+     * 顶面高度用 getCollisionShape().max(Y)，所以半砖/床/栅栏等非完整方块也算得准。
+     *
+     * 每一步按原版 travelInAir 的顺序：
+     *   1. 先按当前速度位移
+     *   2. 水平速度 × 0.91（脚下方块的摩擦）
+     *   3. 垂直速度 = (vy - 0.08) × 0.98
+     * 接管期间玩家输入已归零，所以模拟里不含输入加速度。
      */
-    private double predictNextMotionY(double currentMotionY) {
-        return (currentMotionY - 0.08) * 0.98;
+    private Landing predictLanding(LocalPlayer p, ClientLevel level) {
+        double x = p.getX(), y = p.getY(), z = p.getZ();
+        Vec3 v = p.getDeltaMovement();
+        double vx = v.x, vy = v.y, vz = v.z;
+        double fall = p.fallDistance;
+        double half = p.getBbWidth() / 2.0;
+        int minY = level.getMinY();
+
+        for (int t = 1; t <= MAX_PREDICT_TICKS; t++) {
+            double prevY = y;          // 位移前的脚底高度
+            x += vx; y += vy; z += vz;
+            vx *= H_FRICTION; vz *= H_FRICTION;
+            vy = (vy - GRAVITY) * V_DRAG;
+            if (prevY > y) fall += prevY - y;   // fallDistance 按本 tick 实际下落量累加
+            if (y < minY) return Landing.NONE;  // 掉出世界
+
+            // 底面 4 个角点所在的方块列
+            int minX = Mth.floor(x - half), maxX = Mth.floor(x + half);
+            int minZ = Mth.floor(z - half), maxZ = Mth.floor(z + half);
+
+            BlockPos intercept = null;
+            double topBest = Double.NEGATIVE_INFINITY, distBest = Double.MAX_VALUE;
+            boolean liquid = false;
+
+            // 本步脚底从 prevY 落到 y，只可能被顶面落在 [y, prevY] 区间里的方块拦截，
+            // 所以只需扫这一小段，不必每 tick 把整根方块列都查一遍。
+            int from = Mth.floor(prevY), to = Mth.floor(y);
+            for (int bx = minX; bx <= maxX; bx++) {
+                for (int bz = minZ; bz <= maxZ; bz++) {
+                    for (int yy = from; yy >= to; yy--) {
+                        BlockPos pos = new BlockPos(bx, yy, bz);
+                        BlockState s = level.getBlockState(pos);
+                        if (s.isAir()) continue;
+                        if (isSafeLanding(s)) { liquid = true; continue; }
+                        VoxelShape shape = s.getCollisionShape(level, pos);
+                        if (shape.isEmpty()) continue;      // 火把/草等没有碰撞体，不拦截
+                        double top = yy + shape.max(Direction.Axis.Y);
+                        if (top > prevY + 1e-9) continue;   // 顶面高于原脚底：是侧面挡住，不算落地
+                        if (y > top) continue;              // 还没落到这个顶面
+                        double d = (bx + 0.5 - x) * (bx + 0.5 - x) + (bz + 0.5 - z) * (bz + 0.5 - z);
+                        if (top > topBest || (top == topBest && d < distBest)) {
+                            topBest = top; distBest = d; intercept = pos;
+                        }
+                    }
+                }
+            }
+            // 有方块拦截就必须放水（哪怕旁边一列是水）；没有拦截、但脚底进了液体，算安全落地
+            if (intercept != null) {
+                return new Landing(true, false, intercept, intercept.above(), t, fall);
+            }
+            if (liquid) return Landing.SAFE;
+        }
+        return Landing.NONE;
+    }
+
+    /** 聊天栏里输入「---」即视为解除指令（不必回车发送）。 */
+    private boolean releaseTextTyped(Minecraft mc) {
+        if (!(mc.screen instanceof ChatScreen screen)) return false;
+        for (var l : screen.children()) {
+            if (l instanceof EditBox box && box.getValue().strip().equals(RELEASE_CHAT_TEXT)) return true;
+        }
+        return false;
     }
 
     @SubscribeEvent
@@ -69,6 +206,25 @@ class WaterClutchHandler {
 
         var p = mc.player;
         var level = mc.level;
+
+        // ========= 接管：安装输入替身 + 维护接管状态 =========
+        // 原版在登录/重生时会给 player.input 重新赋一个新的 KeyboardInput，所以每 tick 核对一次
+        TakeoverInput ti;
+        if (p.input instanceof TakeoverInput t) {
+            ti = t;
+        } else {
+            ti = new TakeoverInput(p.input);
+            p.input = ti;
+        }
+
+        // 接管期间每 tick 检查解除条件：聊天栏「---」/ 已落地或入水 / 兜底超时
+        if (takeover) {
+            takeoverTicks++;
+            if (releaseTextTyped(mc)) endTakeover(mc, ti, "chat");
+            else if (p.onGround() || p.isInWater() || p.isInLava()) endTakeover(mc, ti, "land");
+            else if (takeoverTicks > TAKEOVER_MAX_TICKS) endTakeover(mc, ti, "timeout");
+        }
+        ti.takeover = takeover;
 
         // ========= RECYCLE: pick up water after landing =========
         if (recycleTarget != null) {
@@ -133,102 +289,43 @@ class WaterClutchHandler {
             // If !onGround, keep waiting — player hasn't landed yet
         }
 
-        // ========= CLUTCH: predict fall damage and place water =========
+        // ========= CLUTCH: 预测落点 → 落地前接管 → 最后一 tick 放水 =========
 
-        // Skip irrelevant states
-        if (p.onGround()) return;
-        if (p.isCreative() || p.isSpectator()) return;
-        if (p.getAbilities().flying) return;
-        if (p.isFallFlying()) return;
-        if (p.isInWater() || p.isInLava()) return;
+        // 不适合放水的情形：直接返回，已开始的接管也一并解除
+        String skip = null;
+        if (p.onGround()) skip = "ground";
+        else if (p.isCreative() || p.isSpectator()) skip = "creative";
+        else if (p.getAbilities().flying) skip = "flying";
+        else if (p.isFallFlying()) skip = "elytra";
+        else if (p.isInWater() || p.isInLava()) skip = "liquid";
+        else if (level.dimension() == Level.NETHER) skip = "nether"; // 下界的水会蒸发
+        if (skip != null) {
+            endTakeover(mc, ti, skip);
+            return;
+        }
         if (p.fallDistance < 2.0f) return; // not enough fall to bother predicting yet
 
-        // Dimension check: water only works in select dimensions
-        if (level.dimension() == Level.NETHER) return;
-
-        // Cooldown
+        // Cooldown（只拦重复放水，不打断进行中的接管）
         long now = System.currentTimeMillis();
         if (now - lastClutchTime < CLUTCH_COOLDOWN_MS) return;
 
-        // — Predict next-tick landing and fall damage —
-        // Minecraft tick physics:
-        //   1. drag: motionY *= 0.98
-        //   2. gravity: motionY -= 0.08
-        //   3. move: position += motionY
-        //   4. collision check → onGround, fallDistance
-        //
-        // At ClientTickEvent.Post, motionY is post-gravity (step 2 above),
-        // and position is post-movement (step 3 above).
+        // — 落点预测：碰撞箱底面 4 角点 → 拦截方块（见 predictLanding）—
+        Landing landing = predictLanding(p, level);
 
-        double mY = p.getDeltaMovement().y;
-
-        // Simulate next tick's physics:
-        // Next tick will apply gravity then drag, then move
-        double nextMY = (mY - 0.08) * 0.98;
-        double nextY = p.getY() + nextMY;
-
-        // ========= 碰撞检测覆盖整个碰撞箱 =========
-        // 原逻辑只检查玩家中心列（BlockPos.containing 取整）：中心列下方是水就判定
-        // 安全跳过，但身体四角可能被旁边的悬挑方块拦截——玩家实际摔在方块上却没放水。
-        // 现在检查中心 + 四角共 5 列，任意一列被实体方块拦截都会触发放水。
-        Set<BlockPos> columns = new LinkedHashSet<>();
-        columns.add(BlockPos.containing(p.getX(), 0, p.getZ()));
-        double half = p.getBbWidth() / 2.0;
-        double cx = p.getX(), cz = p.getZ();
-        double[][] corners = {
-            {cx - half, cz - half}, {cx - half, cz + half},
-            {cx + half, cz - half}, {cx + half, cz + half}
-        };
-        for (double[] c : corners) columns.add(BlockPos.containing(c[0], 0, c[1]));
-
-        boolean willLand = false;
-        boolean anyLiquid = false;
-        BlockPos belowFeet = null;  // 拦截方块（放水目标）
-        int landTopY = Integer.MIN_VALUE;
-
-        for (BlockPos col : columns) {
-            BlockPos nf = new BlockPos(col.getX(), Mth.floor(nextY), col.getZ());
-            BlockPos bf = nf.below();
-            BlockState sNf = level.getBlockState(nf);
-            BlockState sBf = level.getBlockState(bf);
-            if (isSolidGround(sBf)) {
-                // 落在 bf 顶面（高度 nf.getY()）
-                willLand = true;
-                if (nf.getY() > landTopY) { landTopY = nf.getY(); belowFeet = bf; }
-            } else if (isSolidGround(sNf)) {
-                // 身体直接撞进 nf（更高一级的拦截）
-                willLand = true;
-                if (nf.getY() + 1 > landTopY) { landTopY = nf.getY() + 1; belowFeet = nf; }
-            } else if (isSafeLanding(sNf) || isSafeLanding(sBf)) {
-                anyLiquid = true;
-            }
-        }
-
-        if (!willLand) {
-            if (anyLiquid) System.out.println("[ABCDwater] Landing on liquid, skip");
+        if (!landing.found() || landing.safe()) {
+            if (landing.safe()) endTakeover(mc, ti, "landing-now-safe");
             return;
         }
-        // 命中方块被拦截 → 必须放水，即使中心列是水也不跳过
-
-        // Predicted fallDistance when landing:
-        // fallDistance accumulates each tick: fallDistance += max(0, -next_motionY)
-        double accumFall = p.fallDistance;
-        if (nextMY < 0) accumFall += -nextMY;
 
         // Fall damage when fallDistance > 3.0
-        if (accumFall <= 3.5) {
-            System.out.println("[ABCDwater] Next-land fallDist="
-                + String.format("%.2f", accumFall) + " < 3.5, safe");
+        if (landing.fallDist() <= 3.5) {
+            endTakeover(mc, ti, "no-damage");
             return;
         }
 
-        // Check distance: can we reach the ground face by looking down?
-        double eyeY = p.getEyeY();
-        double faceY = belowFeet.getY() + 1.0;
-        double distToFace = eyeY - faceY;
-        if (distToFace > 4.4 || distToFace < 0.3) {
-            System.out.println("[ABCDwater] Can't reach: " + String.format("%.2f", distToFace));
-            return;
+        // 落点又变远 / 预测不到 → 解除接管
+        if (takeover && (landing.ticks() > TAKEOVER_RELEASE_TICKS || landing.ticks() < 1)) {
+            endTakeover(mc, ti, "landing-moved");
         }
 
         // Find water bucket
@@ -240,7 +337,36 @@ class WaterClutchHandler {
                 break;
             }
         }
-        if (waterSlot < 0) return;
+        if (waterSlot < 0) {
+            endTakeover(mc, ti, "no-bucket");
+            return;
+        }
+
+        BlockPos belowFeet = landing.intercept();  // 拦截方块（放水目标）
+        double accumFall = landing.fallDist();
+
+        // — 落地前 4 tick：接管移动，让玩家的移动输入失效，保证预测的落点不变 —
+        if (!takeover && landing.ticks() <= TAKEOVER_AT_TICKS) {
+            takeover = true;
+            takeoverTicks = 0;
+            ti.takeover = true;
+            BlockPos w = landing.waterPos();
+            mc.gui.getChat().addClientSystemMessage(Component.translatable(
+                "message.abcdwater.takeover", w.getX(), w.getY(), w.getZ(), landing.ticks()));
+            System.out.println("[ABCDwater] Takeover ON: landing=" + w + " in " + landing.ticks() + " ticks");
+        }
+
+        // 还没到最后一 tick：只接管，不放水
+        if (landing.ticks() > 1) return;
+
+        // Check distance: can we reach the ground face by looking down?
+        double eyeY = p.getEyeY();
+        double faceY = belowFeet.getY() + 1.0;
+        double distToFace = eyeY - faceY;
+        if (distToFace > 4.4 || distToFace < 0.3) {
+            System.out.println("[ABCDwater] Can't reach: " + String.format("%.2f", distToFace));
+            return;
+        }
 
         int prevSlot = inv.getSelectedSlot();
         if (waterSlot != prevSlot) inv.setSelectedSlot(waterSlot);
@@ -269,11 +395,10 @@ class WaterClutchHandler {
 
         if (success) {
             // Water placed — remember where for recycling (1 block above ground)
-            recycleTarget = belowFeet.above();
+            recycleTarget = landing.waterPos();
             recycleAttempts = 0;
             // 游戏内提示，跟随游戏语言（assets/abcdwater/lang/{en_us,zh_cn}.json）
-            // 26.1 起 ChatComponent.addMessage 改为按来源拆分：
-            // addClientSystemMessage(Component) = 客户端本地系统消息（已 javap 26.1.2 client.jar 核实）
+            // 26.1 起 ChatComponent.addMessage 按来源拆分（javap 26.1.2 client.jar 核实）
             mc.gui.getChat().addClientSystemMessage(Component.translatable(
                 "message.abcdwater.clutch", String.format("%.1f", accumFall)));
             System.out.println("[ABCDwater] CLUTCH! predicted fall="
@@ -284,5 +409,17 @@ class WaterClutchHandler {
         }
 
         lastClutchTime = now;
+    }
+
+    /** 解除接管；没在接管时是空操作。 */
+    private void endTakeover(Minecraft mc, TakeoverInput ti, String reason) {
+        if (!takeover) return;
+        takeover = false;
+        takeoverTicks = 0;
+        ti.takeover = false;
+        if ("chat".equals(reason)) {
+            mc.gui.getChat().addClientSystemMessage(Component.translatable("message.abcdwater.release"));
+        }
+        System.out.println("[ABCDwater] Takeover released: " + reason);
     }
 }

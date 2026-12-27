@@ -1,1 +1,1 @@
-{"itemGroup.abcdwater": "ABCDwater", "mod.abcdwater.name": "ABCDwater - 自动落地水", "message.abcdwater.clutch": "§9ABCDwater§r：已自动放水！预计坠落 %s 格"}
+{"itemGroup.abcdwater":"ABCDwater","mod.abcdwater.name":"ABCDwater - 自动落地水","message.abcdwater.clutch":"§9ABCDwater§r：已自动放水！预计坠落 %s 格","message.abcdwater.takeover":"§9ABCDwater§r：已接管移动！预判落点 %s %s %s，%s tick 后落地","message.abcdwater.release":"§9ABCDwater§r：已解除移动接管（---）"}
