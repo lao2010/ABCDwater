@@ -31,7 +31,7 @@ jobs:
           restore-keys: gradle-${{ runner.os }}-
 
       - name: Build
-        run: ./gradlew build --no-daemon
+        run: bash gradlew build --no-daemon
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
