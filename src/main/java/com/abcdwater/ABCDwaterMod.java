@@ -9,6 +9,7 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.util.Mth;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.ai.attributes.Attributes;
@@ -233,67 +234,48 @@ class WaterClutchHandler {
         }
         ti.takeover = takeover;
 
-        // ========= RECYCLE: pick up water after landing =========
+        // ========= RECYCLE: 落地后收回水 =========
+        // 舀水的真实路径（26.1.2 BucketItem 反编译）：空桶没有 useOn 重载，只走 use()，
+        // 内部用「只命中水源」的视线射线（射程 = player.blockInteractionRange()，默认 4.5）。
+        // 所以收水 = 把视线对准水方块中心再右击；并且要先补发一个位置+朝向包——
+        // 服务器不采信右击包里的旋转，用的是上一次移动包的朝向，不同步的话客户端舀到、服务器舀不到。
         if (recycleTarget != null) {
-            boolean waterStillThere = isWaterBlock(level.getBlockState(recycleTarget));
-            if (!waterStillThere) {
+            if (!isWaterBlock(level.getBlockState(recycleTarget))) {
                 recycleTarget = null;
                 recycleAttempts = 0;
-            } else if (p.onGround()) {
-                // Player is on ground and water is nearby — try to pick it up
-                Inventory inv = p.getInventory();
-                int bucketSlot = -1;
-                for (int i = 0; i < 9; i++) {
-                    if (inv.getItem(i).is(Items.BUCKET)) {
-                        bucketSlot = i;
-                        break;
+            } else {
+                boolean waiting = !p.onGround() && !p.isInWater();   // 还在空中/坠落：等落地，不烧次数
+                double eyeDist = p.getEyePosition().distanceTo(Vec3.atCenterOf(recycleTarget));
+                if (waiting) {
+                    // noop
+                } else if (eyeDist > p.blockInteractionRange() + 1.5) {
+                    // 人走远了：放下的水是水源不会自己消失，等玩家回来再收，也不烧次数
+                } else {
+                    Inventory inv = p.getInventory();
+                    int bucketSlot = -1;
+                    for (int i = 0; i < 9; i++) {
+                        if (inv.getItem(i).is(Items.BUCKET)) {
+                            bucketSlot = i;
+                            break;
+                        }
                     }
-                }
-                if (bucketSlot >= 0) {
-                    // Debug: log block state at target
-                    BlockState targetState = mc.level.getBlockState(recycleTarget);
-                    boolean isWater = targetState.getBlock() == Blocks.WATER;
-
-                    int prev = inv.getSelectedSlot();
-                    if (bucketSlot != prev) inv.setSelectedSlot(bucketSlot);
-
-                    // Try useItemOn with the BLOCK CENTER as hit location
-                    Vec3 hitVec = Vec3.atCenterOf(recycleTarget);
-                    // Try different directions - UP means the water surface
-                    BlockHitResult bh = new BlockHitResult(hitVec, Direction.UP, recycleTarget, false);
-                    InteractionResult result = mc.gameMode.useItemOn(p, InteractionHand.MAIN_HAND, bh);
-
-                    if (!result.consumesAction()) {
-                        // Also try looking down (for when player is on ground next to water)
-                        float px = p.getXRot(), py = p.getYRot();
-                        p.setXRot(90.0f);
-                        result = mc.gameMode.useItem(p, InteractionHand.MAIN_HAND);
-                        p.setXRot(px); p.setYRot(py);
+                    if (bucketSlot >= 0) {
+                        int prev = inv.getSelectedSlot();
+                        if (bucketSlot != prev) inv.setSelectedSlot(bucketSlot);
+                        boolean ok = aimAndScoop(mc, p, recycleTarget);
+                        if (bucketSlot != prev) inv.setSelectedSlot(prev);
+                        if (ok) {
+                            System.out.println("[ABCDwater] Water recycled! at=" + recycleTarget);
+                            // 水没了 → 下一 tick isWaterBlock 为假，自动清空 target
+                        } else if (++recycleAttempts > 40) {
+                            System.out.println("[ABCDwater] Recycle gave up after " + recycleAttempts + " attempts");
+                            recycleTarget = null;
+                            recycleAttempts = 0;
+                        }
                     }
-
-                    if (result.consumesAction()) {
-                        System.out.println("[ABCDwater] Water recycled! isWater=" + isWater);
-                    } else {
-                        Vec3 e = p.getEyePosition();
-                        Vec3 bc = Vec3.atCenterOf(recycleTarget);
-                        double dist = e.distanceTo(bc);
-                        System.out.println("[ABCDwater] Recycle " + recycleAttempts
-                            + " result=" + result
-                            + " isWater=" + isWater
-                            + " eye2center=" + String.format("%.2f", dist)
-                            + " held=" + inv.getSelectedSlot());
-                    }
-
-                    if (bucketSlot != prev) inv.setSelectedSlot(prev);
-                }
-
-                if (++recycleAttempts > 40) { // ~2 seconds of trying
-                    System.out.println("[ABCDwater] Recycle gave up after " + recycleAttempts + " attempts");
-                    recycleTarget = null;
-                    recycleAttempts = 0;
+                    // 没有空桶：不烧次数，等玩家腾出桶再收
                 }
             }
-            // If !onGround, keep waiting — player hasn't landed yet
         }
 
         // ========= CLUTCH: 预测落点 → 落地前接管 → 最后一 tick 放水 =========
@@ -419,6 +401,32 @@ class WaterClutchHandler {
         }
 
         lastClutchTime = now;
+    }
+
+    /**
+     * 把视线对准水方块中心后右击，让原版空桶的「只命中水源」射线去舀水。
+     * 服务器端射线用的是上一次移动包的朝向（不采信右击包里的旋转），
+     * 所以先补发一个 PosRot 包把强制后的朝向同步给服务器，客户端/服务器才会同时命中。
+     */
+    private boolean aimAndScoop(Minecraft mc, LocalPlayer p, BlockPos target) {
+        Vec3 eye = p.getEyePosition();
+        Vec3 aim = Vec3.atCenterOf(target);
+        Vec3 d = aim.subtract(eye);
+        double horiz = Math.sqrt(d.x * d.x + d.z * d.z);
+        if (d.x * d.x + d.y * d.y + d.z * d.z < 1e-6) return false;
+
+        float prevYRot = p.getYRot(), prevXRot = p.getXRot();
+        float yaw = (float) (Math.toDegrees(Math.atan2(d.z, d.x)) - 90.0);
+        float pitch = (float) (-Math.toDegrees(Math.atan2(d.y, horiz)));
+        p.setYRot(yaw);
+        p.setXRot(pitch);
+        // 同步朝向给服务器（同 tick 内旧朝向的移动包已经发过了，这条补上新的）
+        p.connection.send(new ServerboundMovePlayerPacket.PosRot(
+            p.getX(), p.getY(), p.getZ(), yaw, pitch, p.onGround(), false));
+        InteractionResult result = mc.gameMode.useItem(p, InteractionHand.MAIN_HAND);
+        p.setYRot(prevYRot);
+        p.setXRot(prevXRot);
+        return result.consumesAction();
     }
 
     /**
