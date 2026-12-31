@@ -1,28 +1,25 @@
 package com.abcdwater;
 
+import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.ChatScreen;
 import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.client.player.ClientInput;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.network.chat.Component;
-import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 import net.minecraft.util.Mth;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
-import net.minecraft.world.entity.player.Input;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.Vec2;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -37,50 +34,6 @@ public class ABCDwaterMod {
     public ABCDwaterMod() {
         System.out.println("[ABCDwater] Loaded!");
         NeoForge.EVENT_BUS.register(new WaterClutchHandler());
-    }
-}
-
-/**
- * 接管移动用的输入替身（26.1.2 client.jar 反编译核实）。
- *
- * 原版链路：
- *   LocalPlayer.aiStep():  input.tick() 读键盘 → applyInput() 用 input.getMoveVector() / input.keyPresses.jump()
- *   LocalPlayer.tick():    把 input.keyPresses 原样发给服务器（ServerboundPlayerInputPacket）
- * ClientInput 是普通可继承类、LocalPlayer.input 是 public 字段，
- * 所以包一层：原键盘输入照常采样，接管期间把「本地物理用到的」和「发给服务器的」输入一起归零。
- */
-class TakeoverInput extends ClientInput {
-    private final ClientInput delegate;
-    volatile boolean takeover;
-
-    TakeoverInput(ClientInput delegate) {
-        this.delegate = delegate;
-    }
-
-    @Override
-    public void tick() {
-        delegate.tick();
-        keyPresses = delegate.keyPresses;
-        moveVector = delegate.getMoveVector();
-        if (takeover) {
-            keyPresses = Input.EMPTY;
-            moveVector = Vec2.ZERO;
-        }
-    }
-
-    @Override
-    public Vec2 getMoveVector() {
-        return takeover ? Vec2.ZERO : super.getMoveVector();
-    }
-
-    @Override
-    public boolean hasForwardImpulse() {
-        return !takeover && super.hasForwardImpulse();
-    }
-
-    @Override
-    public void makeJump() {
-        if (!takeover) delegate.makeJump();
     }
 }
 
@@ -113,6 +66,22 @@ class WaterClutchHandler {
     private static final String RELEASE_CHAT_TEXT = "---";
     private boolean takeover = false;
     private int takeoverTicks = 0;
+    private KeyMapping[] moveKeysCache = null;
+
+    // 舀水两段式：aim tick 对准水方块（朝向随下一 tick 的正常移动包同步给服务器），
+    // 下一 tick 的 Post 里右击并恢复视角。不伪造任何移动包序，反作弊无从判非法。
+    private float scoopAimYaw = Float.NaN;
+    private float scoopAimPitch = Float.NaN;
+
+    /** 接管期间要释放的移动键（移动方向 + 跳 + 疾跑 + 潜行）。 */
+    private KeyMapping[] moveKeys() {
+        if (moveKeysCache == null) {
+            var o = Minecraft.getInstance().options;
+            moveKeysCache = new KeyMapping[]{
+                o.keyUp, o.keyDown, o.keyLeft, o.keyRight, o.keyJump, o.keySprint, o.keyShift};
+        }
+        return moveKeysCache;
+    }
 
     private boolean isWaterBlock(BlockState state) {
         var b = state.getBlock();
@@ -215,41 +184,36 @@ class WaterClutchHandler {
         var p = mc.player;
         var level = mc.level;
 
-        // ========= 接管：安装输入替身 + 维护接管状态 =========
-        // 原版在登录/重生时会给 player.input 重新赋一个新的 KeyboardInput，所以每 tick 核对一次
-        TakeoverInput ti;
-        if (p.input instanceof TakeoverInput t) {
-            ti = t;
-        } else {
-            ti = new TakeoverInput(p.input);
-            p.input = ti;
-        }
-
-        // 接管期间每 tick 检查解除条件：聊天栏「---」/ 已落地或入水 / 兜底超时
+        // ========= 接管：释放移动键 =========
+        // v2.4.0：不再包装/伪造输入（会被服务器反作弊判为「非法玩家移动的数据包」），
+        // 改成把移动键的按键状态按下去（setDown(false)），效果等同玩家真的松开了键——
+        // 本地物理、发给服务器的输入和移动包三者天然一致。
+        // 松开的键在接管结束后由系统的按键重复事件自动恢复按住状态（约 0.5 秒内）。
         if (takeover) {
             takeoverTicks++;
-            if (releaseTextTyped(mc)) endTakeover(mc, ti, "chat");
-            else if (p.onGround() || p.isInWater() || p.isInLava()) endTakeover(mc, ti, "land");
-            else if (takeoverTicks > TAKEOVER_MAX_TICKS) endTakeover(mc, ti, "timeout");
+            for (KeyMapping k : moveKeys()) k.setDown(false);
+            if (releaseTextTyped(mc)) endTakeover(mc, "chat");
+            else if (p.onGround() || p.isInWater() || p.isInLava()) endTakeover(mc, "land");
+            else if (takeoverTicks > TAKEOVER_MAX_TICKS) endTakeover(mc, "timeout");
         }
-        ti.takeover = takeover;
 
         // ========= RECYCLE: 落地后收回水 =========
         // 舀水的真实路径（26.1.2 BucketItem 反编译）：空桶没有 useOn 重载，只走 use()，
-        // 内部用「只命中水源」的视线射线（射程 = player.blockInteractionRange()，默认 4.5）。
-        // 所以收水 = 把视线对准水方块中心再右击；并且要先补发一个位置+朝向包——
-        // 服务器不采信右击包里的旋转，用的是上一次移动包的朝向，不同步的话客户端舀到、服务器舀不到。
+        // 内部用「只命中水源」的视线射线（射程 = player.blockInteractionRange()，默认 4.5），
+        // 且服务器的射线用的是上一次移动包的朝向（不采信右击包里的旋转）。
+        // 所以收水用两段式：本 tick 只把视线对准水方块中心 → 下一 tick 的正常移动包
+        // 会把该朝向带给服务器 → 那时再右击。全程不伪造包序，反作弊无从判非法。
         if (recycleTarget != null) {
             if (!isWaterBlock(level.getBlockState(recycleTarget))) {
+                restoreScoopAim(p);          // 水没了：把对准水时改掉的视角还回去
                 recycleTarget = null;
                 recycleAttempts = 0;
             } else {
                 boolean waiting = !p.onGround() && !p.isInWater();   // 还在空中/坠落：等落地，不烧次数
                 double eyeDist = p.getEyePosition().distanceTo(Vec3.atCenterOf(recycleTarget));
-                if (waiting) {
-                    // noop
-                } else if (eyeDist > p.blockInteractionRange() + 1.5) {
-                    // 人走远了：放下的水是水源不会自己消失，等玩家回来再收，也不烧次数
+                if (waiting || eyeDist > p.blockInteractionRange() + 1.5) {
+                    restoreScoopAim(p);      // 落地/走远前先把视角还回去，改天再收
+                    // 放下的水是水源不会自己消失：等落地/回来再收，不烧次数
                 } else {
                     Inventory inv = p.getInventory();
                     int bucketSlot = -1;
@@ -259,21 +223,38 @@ class WaterClutchHandler {
                             break;
                         }
                     }
-                    if (bucketSlot >= 0) {
+                    if (bucketSlot < 0) {
+                        restoreScoopAim(p);  // 没有空桶：不烧次数，等玩家腾出桶再收
+                    } else {
                         int prev = inv.getSelectedSlot();
                         if (bucketSlot != prev) inv.setSelectedSlot(bucketSlot);
-                        boolean ok = aimAndScoop(mc, p, recycleTarget);
+                        boolean ok;
+                        if (!Float.isNaN(scoopAimYaw)) {
+                            // aim tick：朝向已随上一 tick 的正常移动包同步给服务器，现在右击并恢复视角
+                            forceAim(p, recycleTarget);
+                            InteractionResult result = mc.gameMode.useItem(p, InteractionHand.MAIN_HAND);
+                            p.setYRot(scoopAimYaw);
+                            p.setXRot(scoopAimPitch);
+                            scoopAimYaw = Float.NaN;
+                            ok = result.consumesAction();
+                        } else {
+                            // 对准 tick：本 tick 只把视线转向水方块中心，右击放到下一 tick
+                            scoopAimYaw = p.getYRot();
+                            scoopAimPitch = p.getXRot();
+                            forceAim(p, recycleTarget);
+                            ok = false;
+                        }
                         if (bucketSlot != prev) inv.setSelectedSlot(prev);
                         if (ok) {
                             System.out.println("[ABCDwater] Water recycled! at=" + recycleTarget);
                             // 水没了 → 下一 tick isWaterBlock 为假，自动清空 target
                         } else if (++recycleAttempts > 40) {
+                            restoreScoopAim(p);
                             System.out.println("[ABCDwater] Recycle gave up after " + recycleAttempts + " attempts");
                             recycleTarget = null;
                             recycleAttempts = 0;
                         }
                     }
-                    // 没有空桶：不烧次数，等玩家腾出桶再收
                 }
             }
         }
@@ -291,7 +272,7 @@ class WaterClutchHandler {
         else if (p.onClimbable()) skip = "climbing";             // 梯子/藤蔓上：不会摔，也不符合自由落体模型
         else if (p.hasEffect(MobEffects.SLOW_FALLING) || p.hasEffect(MobEffects.LEVITATION)) skip = "effect";
         if (skip != null) {
-            endTakeover(mc, ti, skip);
+            endTakeover(mc, skip);
             return;
         }
         // 注意：这里不再有「已下落不足 N 格就不预测」的门槛——
@@ -305,19 +286,19 @@ class WaterClutchHandler {
         Landing landing = predictLanding(p, level);
 
         if (!landing.found() || landing.safe()) {
-            if (landing.safe()) endTakeover(mc, ti, "landing-now-safe");
+            if (landing.safe()) endTakeover(mc, "landing-now-safe");
             return;
         }
 
         // 只要按原版公式算出来会掉血（哪怕 1 点）就放水
         if (!willTakeFallDamage(p, landing.fallDist())) {
-            endTakeover(mc, ti, "no-damage");
+            endTakeover(mc, "no-damage");
             return;
         }
 
         // 落点又变远 / 预测不到 → 解除接管
         if (takeover && (landing.ticks() > TAKEOVER_RELEASE_TICKS || landing.ticks() < 1)) {
-            endTakeover(mc, ti, "landing-moved");
+            endTakeover(mc, "landing-moved");
         }
 
         // Find water bucket
@@ -330,7 +311,7 @@ class WaterClutchHandler {
             }
         }
         if (waterSlot < 0) {
-            endTakeover(mc, ti, "no-bucket");
+            endTakeover(mc, "no-bucket");
             return;
         }
 
@@ -341,7 +322,7 @@ class WaterClutchHandler {
         if (!takeover && landing.ticks() <= TAKEOVER_AT_TICKS) {
             takeover = true;
             takeoverTicks = 0;
-            ti.takeover = true;
+            for (KeyMapping k : moveKeys()) k.setDown(false);
             BlockPos w = landing.waterPos();
             mc.gui.getChat().addClientSystemMessage(Component.translatable(
                 "message.abcdwater.takeover", w.getX(), w.getY(), w.getZ(), landing.ticks()));
@@ -403,30 +384,22 @@ class WaterClutchHandler {
         lastClutchTime = now;
     }
 
-    /**
-     * 把视线对准水方块中心后右击，让原版空桶的「只命中水源」射线去舀水。
-     * 服务器端射线用的是上一次移动包的朝向（不采信右击包里的旋转），
-     * 所以先补发一个 PosRot 包把强制后的朝向同步给服务器，客户端/服务器才会同时命中。
-     */
-    private boolean aimAndScoop(Minecraft mc, LocalPlayer p, BlockPos target) {
-        Vec3 eye = p.getEyePosition();
-        Vec3 aim = Vec3.atCenterOf(target);
-        Vec3 d = aim.subtract(eye);
+    /** 把视线对准水方块中心（供舀水两段式使用）。 */
+    private void forceAim(LocalPlayer p, BlockPos target) {
+        Vec3 d = Vec3.atCenterOf(target).subtract(p.getEyePosition());
         double horiz = Math.sqrt(d.x * d.x + d.z * d.z);
-        if (d.x * d.x + d.y * d.y + d.z * d.z < 1e-6) return false;
+        if (d.x * d.x + d.y * d.y + d.z * d.z < 1e-6) return;
+        p.setYRot((float) (Math.toDegrees(Math.atan2(d.z, d.x)) - 90.0));
+        p.setXRot((float) (-Math.toDegrees(Math.atan2(d.y, horiz))));
+    }
 
-        float prevYRot = p.getYRot(), prevXRot = p.getXRot();
-        float yaw = (float) (Math.toDegrees(Math.atan2(d.z, d.x)) - 90.0);
-        float pitch = (float) (-Math.toDegrees(Math.atan2(d.y, horiz)));
-        p.setYRot(yaw);
-        p.setXRot(pitch);
-        // 同步朝向给服务器（同 tick 内旧朝向的移动包已经发过了，这条补上新的）
-        p.connection.send(new ServerboundMovePlayerPacket.PosRot(
-            p.getX(), p.getY(), p.getZ(), yaw, pitch, p.onGround(), false));
-        InteractionResult result = mc.gameMode.useItem(p, InteractionHand.MAIN_HAND);
-        p.setYRot(prevYRot);
-        p.setXRot(prevXRot);
-        return result.consumesAction();
+    /** 舀水流程中断时，把对准水方块时改掉的玩家视角还回去。 */
+    private void restoreScoopAim(LocalPlayer p) {
+        if (!Float.isNaN(scoopAimYaw)) {
+            p.setYRot(scoopAimYaw);
+            p.setXRot(scoopAimPitch);
+            scoopAimYaw = Float.NaN;
+        }
     }
 
     /**
@@ -447,11 +420,10 @@ class WaterClutchHandler {
     }
 
     /** 解除接管；没在接管时是空操作。 */
-    private void endTakeover(Minecraft mc, TakeoverInput ti, String reason) {
+    private void endTakeover(Minecraft mc, String reason) {
         if (!takeover) return;
         takeover = false;
         takeoverTicks = 0;
-        ti.takeover = false;
         if ("chat".equals(reason)) {
             mc.gui.getChat().addClientSystemMessage(Component.translatable("message.abcdwater.release"));
         }
