@@ -15,6 +15,7 @@ import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
@@ -59,6 +60,12 @@ class WaterClutchHandler {
     // 预测坠落距离的容错余量：宁可多放一次水，也不冒险让玩家掉血
     private static final double FALL_SAFETY_MARGIN = 0.1;
 
+    // ====== 岩浆收水的灼烧代价（26.1.2 Entity 字节码核实）======
+    // lavaHurt：4 点/10 tick，进岩浆第一跳立即结算（舀走流程约 2~4 tick，只会挨第一跳）
+    // lavaIgnite：进岩浆即着火 15 秒，着火每秒 1 点；抗火药水对岩浆和着火全部免疫
+    private static final double LAVA_HIT = 4.0;
+    private static final double FIRE_AFTER = 15.0;
+
     // ====== 落地前接管移动 ======
     private static final int TAKEOVER_AT_TICKS = 4;      // 距落地 ≤ 4 tick 开始接管
     private static final int TAKEOVER_RELEASE_TICKS = 8; // 落点又变远（> 8 tick）就解除
@@ -83,9 +90,9 @@ class WaterClutchHandler {
         return moveKeysCache;
     }
 
-    private boolean isWaterBlock(BlockState state) {
+    private boolean isScoopableFluid(BlockState state) {
         var b = state.getBlock();
-        return b == Blocks.WATER || b == Blocks.BUBBLE_COLUMN;
+        return b == Blocks.WATER || b == Blocks.BUBBLE_COLUMN || b == Blocks.LAVA;
     }
     private boolean isSafeLanding(BlockState state) {
         var b = state.getBlock();
@@ -204,7 +211,7 @@ class WaterClutchHandler {
         // 所以收水用两段式：本 tick 只把视线对准水方块中心 → 下一 tick 的正常移动包
         // 会把该朝向带给服务器 → 那时再右击。全程不伪造包序，反作弊无从判非法。
         if (recycleTarget != null) {
-            if (!isWaterBlock(level.getBlockState(recycleTarget))) {
+            if (!isScoopableFluid(level.getBlockState(recycleTarget))) {
                 restoreScoopAim(p);          // 水没了：把对准水时改掉的视角还回去
                 recycleTarget = null;
                 recycleAttempts = 0;
@@ -268,7 +275,6 @@ class WaterClutchHandler {
         else if (p.getAbilities().flying) skip = "flying";
         else if (p.isFallFlying()) skip = "elytra";
         else if (p.isInWater() || p.isInLava()) skip = "liquid";
-        else if (level.dimension() == Level.NETHER) skip = "nether"; // 下界的水会蒸发
         else if (p.onClimbable()) skip = "climbing";             // 梯子/藤蔓上：不会摔，也不符合自由落体模型
         else if (p.hasEffect(MobEffects.SLOW_FALLING) || p.hasEffect(MobEffects.LEVITATION)) skip = "effect";
         if (skip != null) {
@@ -290,8 +296,9 @@ class WaterClutchHandler {
             return;
         }
 
-        // 只要按原版公式算出来会掉血（哪怕 1 点）就放水
-        if (!willTakeFallDamage(p, landing.fallDist())) {
+        // 按原版公式结算的摔落伤害；为 0 就不用救
+        double fallDmg = fallDamageOf(p, landing.fallDist());
+        if (fallDmg <= 0) {
             endTakeover(mc, "no-damage");
             return;
         }
@@ -301,21 +308,32 @@ class WaterClutchHandler {
             endTakeover(mc, "landing-moved");
         }
 
-        // Find water bucket
+        // —— 选容器：优先水桶（无灼烧）；下界的水放不出来；没水桶时按伤害比较决定岩浆 ——
+        boolean nether = level.dimension() == Level.NETHER;
         Inventory inv = p.getInventory();
-        int waterSlot = -1;
-        for (int i = 0; i < 9; i++) {
-            if (inv.getItem(i).is(Items.WATER_BUCKET)) {
-                waterSlot = i;
-                break;
+        int waterSlot = findBucketSlot(inv, Items.WATER_BUCKET);
+        int lavaSlot = findBucketSlot(inv, Items.LAVA_BUCKET);
+        String fluid;
+        int containerSlot;
+        if (waterSlot >= 0 && !nether) {
+            fluid = "water";
+            containerSlot = waterSlot;
+        } else {
+            double burn = lavaBurnDamage(p);
+            if (lavaSlot < 0) {
+                endTakeover(mc, nether ? "nether-no-lava" : "no-bucket");
+                return;
             }
-        }
-        if (waterSlot < 0) {
-            endTakeover(mc, "no-bucket");
-            return;
+            if (fallDmg <= burn) {
+                // 摔的伤害不超过灼烧代价，用岩浆反而更亏 → 不救
+                endTakeover(mc, "lava-not-worth");
+                return;
+            }
+            fluid = "lava";
+            containerSlot = lavaSlot;
         }
 
-        BlockPos belowFeet = landing.intercept();  // 拦截方块（放水目标）
+        BlockPos belowFeet = landing.intercept();  // 拦截方块（放流体目标）
         double accumFall = landing.fallDist();
 
         // — 落地前 4 tick：接管移动，让玩家的移动输入失效，保证预测的落点不变 —
@@ -342,7 +360,7 @@ class WaterClutchHandler {
         }
 
         int prevSlot = inv.getSelectedSlot();
-        if (waterSlot != prevSlot) inv.setSelectedSlot(waterSlot);
+        if (containerSlot != prevSlot) inv.setSelectedSlot(containerSlot);
 
         // Method 1: look down + useItem (raytrace to block face)
         float prevXRot = p.getXRot();
@@ -364,19 +382,22 @@ class WaterClutchHandler {
 
         p.setXRot(prevXRot);
         p.setYRot(prevYRot);
-        if (waterSlot != prevSlot) inv.setSelectedSlot(prevSlot);
+        if (containerSlot != prevSlot) inv.setSelectedSlot(prevSlot);
 
         if (success) {
-            // Water placed — remember where for recycling (1 block above ground)
+            // 流体已放 — 记住位置，落地后舀回来（拦截方块上方一格）
             recycleTarget = landing.waterPos();
             recycleAttempts = 0;
             // 游戏内提示，跟随游戏语言（assets/abcdwater/lang/{en_us,zh_cn}.json）
             // 26.1 起 ChatComponent.addMessage 按来源拆分（javap 26.1.2 client.jar 核实）
             mc.gui.getChat().addClientSystemMessage(Component.translatable(
-                "message.abcdwater.clutch", String.format("%.1f", accumFall)));
-            System.out.println("[ABCDwater] CLUTCH! predicted fall="
+                "lava".equals(fluid) ? "message.abcdwater.clutchLava" : "message.abcdwater.clutch",
+                String.format("%.1f", accumFall),
+                "lava".equals(fluid) ? String.format("%.0f", lavaBurnDamage(p)) : "0"));
+            System.out.println("[ABCDwater] CLUTCH(" + fluid + ")! predicted fall="
                 + String.format("%.2f", accumFall)
-                + " waterAt=" + recycleTarget);
+                + " burn=" + String.format("%.1f", "lava".equals(fluid) ? lavaBurnDamage(p) : 0)
+                + " fluidAt=" + recycleTarget);
         } else {
             System.out.println("[ABCDwater] Clutch FAILED: " + result);
         }
@@ -403,7 +424,7 @@ class WaterClutchHandler {
     }
 
     /**
-     * 按这个高度落地会不会摔伤。
+     * 按这个高度落地会掉多少血（按原版公式结算，可能为 0）。
      *
      * 原版公式（26.1.2 LivingEntity.calculateFallDamage 字节码核实）：
      *   伤害 = floor((fallDistance + 1e-6 − SAFE_FALL_DISTANCE) × 倍率 × FALL_DAMAGE_MULTIPLIER)
@@ -412,11 +433,26 @@ class WaterClutchHandler {
      * （数据包/模组/药水改了判定线也跟得上），再加 0.1 格余量覆盖模拟与浮点误差。
      * 倍率参数只由跳跃提升等降低伤害的效果传入（<1），忽略它只会更保守，不会漏放。
      */
-    private boolean willTakeFallDamage(LocalPlayer p, double fallDist) {
+    private double fallDamageOf(LocalPlayer p, double fallDist) {
         double power = fallDist + FALL_SAFETY_MARGIN + 1e-6
             - p.getAttributeValue(Attributes.SAFE_FALL_DISTANCE);
-        double dmg = Math.floor(power * p.getAttributeValue(Attributes.FALL_DAMAGE_MULTIPLIER));
-        return dmg > 0;
+        return Math.max(0.0, Math.floor(power * p.getAttributeValue(Attributes.FALL_DAMAGE_MULTIPLIER)));
+    }
+
+    /**
+     * 用岩浆收一次水的灼烧代价。抗火药水对岩浆伤害和着火全部免疫 → 0；
+     * 否则 = 岩浆内第一跳 4 点 + 舀走后仍着火 15 秒 × 1 点/秒 = 19。
+     */
+    private double lavaBurnDamage(LocalPlayer p) {
+        return p.hasEffect(MobEffects.FIRE_RESISTANCE) ? 0.0 : LAVA_HIT + FIRE_AFTER;
+    }
+
+    /** 在快捷栏里找装着指定流体的桶。 */
+    private int findBucketSlot(Inventory inv, Item bucket) {
+        for (int i = 0; i < 9; i++) {
+            if (inv.getItem(i).is(bucket)) return i;
+        }
+        return -1;
     }
 
     /** 解除接管；没在接管时是空操作。 */
