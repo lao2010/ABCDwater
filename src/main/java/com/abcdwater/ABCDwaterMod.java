@@ -1,5 +1,8 @@
 package com.abcdwater;
 
+import com.google.gson.GsonBuilder;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.EditBox;
@@ -8,6 +11,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
 import net.minecraft.world.effect.MobEffects;
@@ -17,6 +21,7 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
@@ -27,6 +32,13 @@ import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.common.NeoForge;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 
 @Mod(ABCDwaterMod.MODID)
 public class ABCDwaterMod {
@@ -82,6 +94,15 @@ class WaterClutchHandler {
 
     // 「这次没用上水桶」的聊天提示：每次坠落只提示一次
     private boolean noWaterNoteShown = false;
+
+    // ====== 坠落观察与现场快照 ======
+    private List<double[]> trajectory = null;       // 本次坠落的每 tick 玩家位置
+    private boolean clutchWatch = false;            // 放水成功后进入观察窗：预期一滴血不掉
+    private float healthAtClutch = Float.MAX_VALUE;
+    private long clutchPlacedMs = 0;
+    private double predictedFallAtClutch = 0;       // 放水时的预判数据，受伤后写进快照
+    private double predictedDmgAtClutch = 0;
+    private BlockPos predictedFluidAtClutch = null;
 
     /** 接管期间要释放的移动键（移动方向 + 跳 + 疾跑 + 潜行）。 */
     private KeyMapping[] moveKeys() {
@@ -193,6 +214,26 @@ class WaterClutchHandler {
 
         var p = mc.player;
         var level = mc.level;
+
+        // ========= 坠落观察：轨迹记录 + 放水后受伤监测 =========
+        // 轨迹：空中每 tick 记一次位置（放水后仍受伤时随快照保存）
+        if (!p.onGround() && !p.isInWater() && !p.isInLava()) {
+            if (trajectory == null) trajectory = new ArrayList<>();
+            if (trajectory.size() < 600) trajectory.add(new double[]{p.getX(), p.getY(), p.getZ()});
+        } else if (!clutchWatch && trajectory != null) {
+            trajectory = null;   // 正常落地且没有待观察的放水：丢弃旧轨迹
+        }
+        // 受伤监测：放水成功本应一滴血不掉；观察窗内掉血 → 保存现场快照（覆盖式）
+        if (clutchWatch) {
+            float hp = p.getHealth();
+            if (hp < healthAtClutch - 0.01f) {
+                clutchWatch = false;
+                saveFallDump(mc, p, hp);
+            } else if (System.currentTimeMillis() - clutchPlacedMs > 10000) {
+                clutchWatch = false;   // 10 秒平安无事：观察结束
+                trajectory = null;
+            }
+        }
 
         // ========= 接管：释放移动键 =========
         // v2.4.0：不再包装/伪造输入（会被服务器反作弊判为「非法玩家移动的数据包」），
@@ -381,6 +422,12 @@ class WaterClutchHandler {
         int prevSlot = inv.getSelectedSlot();
         if (containerSlot != prevSlot) inv.setSelectedSlot(containerSlot);
 
+        // —— 潜行放置判定：正下方命中箱子/按钮/门等可交互方块时，不潜行右键会被方块交互拦下 ——
+        // 复刻放水的俯视射线拿到命中方块，再按原版语义试触发一次「方块右键」；
+        // 会消耗交互 → 放水期间潜行（空中潜行不影响放水与移动）。
+        boolean prevSneak = p.isShiftKeyDown();
+        if (!prevSneak && detectNeedsSneak(mc, p)) p.setShiftKeyDown(true);
+
         // Method 1: look down + useItem (raytrace to block face)
         float prevXRot = p.getXRot();
         float prevYRot = p.getYRot();
@@ -401,11 +448,17 @@ class WaterClutchHandler {
 
         p.setXRot(prevXRot);
         p.setYRot(prevYRot);
+        if (!prevSneak) p.setShiftKeyDown(false);
         if (containerSlot != prevSlot) inv.setSelectedSlot(prevSlot);
 
+        // —— 成功验证：consumesAction 也可能是方块交互（Method 2 落在箱子上）——
+        // 以客户端预测里真的出现可舀流体为准，并让回收瞄准实际放置的位置
+        BlockPos placed = success ? findPlacedFluid(level, landing.waterPos()) : null;
+        success = placed != null;
+
         if (success) {
-            // 流体已放 — 记住位置，落地后舀回来（拦截方块上方一格）
-            recycleTarget = landing.waterPos();
+            // 流体已放 — 记住实际位置，落地后舀回来
+            recycleTarget = placed;
             recycleAttempts = 0;
             // 游戏内提示，跟随游戏语言（assets/abcdwater/lang/{en_us,zh_cn}.json）
             // 26.1 起 ChatComponent.addMessage 按来源拆分（javap 26.1.2 client.jar 核实）
@@ -416,12 +469,116 @@ class WaterClutchHandler {
             System.out.println("[ABCDwater] CLUTCH(" + fluid + ")! predicted fall="
                 + String.format("%.2f", accumFall)
                 + " burn=" + String.format("%.1f", "lava".equals(fluid) ? lavaBurnDamage(p) : 0)
-                + " fluidAt=" + recycleTarget);
+                + " fluidAt=" + placed);
+            // 水路进入观察窗：本应一滴血不掉；若仍掉血，保存现场快照
+            // （岩浆路永远有 4 点岩浆伤害，不观察）
+            if ("water".equals(fluid)) {
+                clutchWatch = true;
+                healthAtClutch = p.getHealth();
+                clutchPlacedMs = now;
+                predictedFallAtClutch = accumFall;
+                predictedDmgAtClutch = fallDmg;
+                predictedFluidAtClutch = placed;
+            }
         } else {
             System.out.println("[ABCDwater] Clutch FAILED: " + result);
         }
 
         lastClutchTime = now;
+    }
+
+    /**
+     * 潜行放置判定：复刻放水的俯视射线（COLLIDER + 流体 NONE），拿到命中方块后
+     * 按原版语义试触发一次「方块右键」——会消耗交互的方块（箱子/按钮/门等）
+     * 会拦下不潜行的右键，此时放水前需要潜行。
+     * 注：客户端试触发对按钮类方块可能有 1 tick 的视觉预测，服务器会自动回滚。
+     */
+    private boolean detectNeedsSneak(Minecraft mc, LocalPlayer p) {
+        try {
+            Vec3 eye = p.getEyePosition();
+            Vec3 end = eye.add(p.calculateViewVector(p.getXRot(), p.getYRot()).scale(p.blockInteractionRange()));
+            ClipContext ctx = new ClipContext(eye, end, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, p);
+            BlockHitResult hit = mc.level.clip(ctx);
+            if (hit.getType() != BlockHitResult.Type.BLOCK) return false;
+            var state = mc.level.getBlockState(hit.getBlockPos());
+            return state.useWithoutItem(mc.level, p, hit).consumesAction();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 放水后在预判位置附近找客户端预测里真的出现的可舀流体（没有则 null）。 */
+    private BlockPos findPlacedFluid(Level level, BlockPos around) {
+        for (int dy = -1; dy <= 1; dy++)
+            for (int dx = -2; dx <= 2; dx++)
+                for (int dz = -2; dz <= 2; dz++) {
+                    BlockPos bp = around.offset(dx, dy, dz);
+                    if (isScoopableFluid(level.getBlockState(bp))) return bp;
+                }
+        return null;
+    }
+
+    /**
+     * 放水后玩家仍受到坠落伤害：把现场快照覆盖写入 config/abcdwater/clutch_fail.json。
+     * 内容：时间/维度/玩家状态/预判落点/实际流体位置/每 tick 轨迹/流体周围 7×7×7 方块布局。
+     */
+    private void saveFallDump(Minecraft mc, LocalPlayer p, float hp) {
+        try {
+            JsonObject root = new JsonObject();
+            root.addProperty("time", Instant.now().toString());
+            root.addProperty("dimension", String.valueOf(mc.level.dimension().identifier()));
+
+            JsonObject pl = new JsonObject();
+            pl.addProperty("x", p.getX());
+            pl.addProperty("y", p.getY());
+            pl.addProperty("z", p.getZ());
+            pl.addProperty("yaw", p.getYRot());
+            pl.addProperty("pitch", p.getXRot());
+            pl.addProperty("onGround", p.onGround());
+            pl.addProperty("healthNow", hp);
+            root.add("player", pl);
+
+            JsonObject pr = new JsonObject();
+            if (predictedFluidAtClutch != null) {
+                pr.addProperty("fluidPos", predictedFluidAtClutch.getX() + "," + predictedFluidAtClutch.getY() + "," + predictedFluidAtClutch.getZ());
+            }
+            pr.addProperty("predictedFallDist", predictedFallAtClutch);
+            pr.addProperty("predictedFallDamage", predictedDmgAtClutch);
+            root.add("predict", pr);
+
+            JsonArray traj = new JsonArray();
+            if (trajectory != null) {
+                for (double[] t : trajectory) {
+                    JsonArray a = new JsonArray();
+                    a.add(t[0]); a.add(t[1]); a.add(t[2]);
+                    traj.add(a);
+                }
+            }
+            root.add("trajectory", traj);
+
+            JsonObject blocks = new JsonObject();
+            BlockPos c = predictedFluidAtClutch != null
+                ? predictedFluidAtClutch
+                : BlockPos.containing(p.getX(), p.getY(), p.getZ());
+            for (int dy = -3; dy <= 3; dy++)
+                for (int dx = -3; dx <= 3; dx++)
+                    for (int dz = -3; dz <= 3; dz++) {
+                        BlockPos bp = c.offset(dx, dy, dz);
+                        var st = mc.level.getBlockState(bp);
+                        blocks.addProperty(bp.getX() + "," + bp.getY() + "," + bp.getZ(),
+                            String.valueOf(BuiltInRegistries.BLOCK.getKey(st.getBlock())));
+                    }
+            root.add("blocks", blocks);
+
+            Path dir = mc.gameDirectory.toPath().resolve("config").resolve("abcdwater");
+            Files.createDirectories(dir);
+            Path file = dir.resolve("clutch_fail.json");
+            Files.write(file, new GsonBuilder().setPrettyPrinting().create()
+                .toJson(root).getBytes(StandardCharsets.UTF_8));
+            System.out.println("[ABCDwater] Still took fall damage after clutch! Snapshot saved: " + file);
+        } catch (Exception e) {
+            System.out.println("[ABCDwater] Save clutch_fail.json failed: " + e);
+        }
     }
 
     /** 把视线对准水方块中心（供舀水两段式使用）。 */
