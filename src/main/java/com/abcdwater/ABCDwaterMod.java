@@ -80,6 +80,9 @@ class WaterClutchHandler {
     private float scoopAimYaw = Float.NaN;
     private float scoopAimPitch = Float.NaN;
 
+    // 「这次没用上水桶」的聊天提示：每次坠落只提示一次
+    private boolean noWaterNoteShown = false;
+
     /** 接管期间要释放的移动键（移动方向 + 跳 + 疾跑 + 潜行）。 */
     private KeyMapping[] moveKeys() {
         if (moveKeysCache == null) {
@@ -278,6 +281,7 @@ class WaterClutchHandler {
         else if (p.onClimbable()) skip = "climbing";             // 梯子/藤蔓上：不会摔，也不符合自由落体模型
         else if (p.hasEffect(MobEffects.SLOW_FALLING) || p.hasEffect(MobEffects.LEVITATION)) skip = "effect";
         if (skip != null) {
+            noWaterNoteShown = false;   // 落地/入水等：下一次坠落重新允许提示
             endTakeover(mc, skip);
             return;
         }
@@ -292,7 +296,10 @@ class WaterClutchHandler {
         Landing landing = predictLanding(p, level);
 
         if (!landing.found() || landing.safe()) {
-            if (landing.safe()) endTakeover(mc, "landing-now-safe");
+            if (landing.safe()) {
+                noWaterNoteShown = false;   // 落点是液体：下一次坠落重新允许提示
+                endTakeover(mc, "landing-now-safe");
+            }
             return;
         }
 
@@ -309,6 +316,7 @@ class WaterClutchHandler {
         }
 
         // —— 选容器：优先水桶（无灼烧）；下界的水放不出来；没水桶时按伤害比较决定岩浆 ——
+        // 凡是没用上水桶的（用岩浆/权衡后不用/没桶），聊天栏都要有体现；每坠落只提示一次
         boolean nether = level.dimension() == Level.NETHER;
         Inventory inv = p.getInventory();
         int waterSlot = findWaterBucketSlot(inv);
@@ -321,11 +329,20 @@ class WaterClutchHandler {
         } else {
             double burn = lavaBurnDamage(p);
             if (lavaSlot < 0) {
+                if (!noWaterNoteShown) {
+                    noWaterNoteShown = true;
+                    mc.gui.getChat().addClientSystemMessage(Component.translatable("message.abcdwater.noteNoBucket"));
+                }
                 endTakeover(mc, nether ? "nether-no-lava" : "no-bucket");
                 return;
             }
             if (fallDmg <= burn) {
-                // 摔的伤害不超过灼烧代价，用岩浆反而更亏 → 不救
+                if (!noWaterNoteShown) {
+                    noWaterNoteShown = true;
+                    mc.gui.getChat().addClientSystemMessage(Component.translatable(
+                        "message.abcdwater.noteNoLava",
+                        String.format("%.0f", fallDmg), String.format("%.0f", burn)));
+                }
                 endTakeover(mc, "lava-not-worth");
                 return;
             }
@@ -343,8 +360,10 @@ class WaterClutchHandler {
             for (KeyMapping k : moveKeys()) k.setDown(false);
             BlockPos w = landing.waterPos();
             mc.gui.getChat().addClientSystemMessage(Component.translatable(
-                "message.abcdwater.takeover", w.getX(), w.getY(), w.getZ(), landing.ticks()));
-            System.out.println("[ABCDwater] Takeover ON: landing=" + w + " in " + landing.ticks() + " ticks");
+                "message.abcdwater.takeover", w.getX(), w.getY(), w.getZ(), landing.ticks(),
+                Component.translatable("lava".equals(fluid)
+                    ? "message.abcdwater.fluid.lava" : "message.abcdwater.fluid.water")));
+            System.out.println("[ABCDwater] Takeover ON(" + fluid + "): landing=" + w + " in " + landing.ticks() + " ticks");
         }
 
         // 还没到最后一 tick：只接管，不放水
