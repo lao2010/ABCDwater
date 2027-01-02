@@ -311,7 +311,7 @@ class WaterClutchHandler {
         // —— 选容器：优先水桶（无灼烧）；下界的水放不出来；没水桶时按伤害比较决定岩浆 ——
         boolean nether = level.dimension() == Level.NETHER;
         Inventory inv = p.getInventory();
-        int waterSlot = findBucketSlot(inv, Items.WATER_BUCKET);
+        int waterSlot = findWaterBucketSlot(inv);
         int lavaSlot = findBucketSlot(inv, Items.LAVA_BUCKET);
         String fluid;
         int containerSlot;
@@ -451,6 +451,21 @@ class WaterClutchHandler {
     private int findBucketSlot(Inventory inv, Item bucket) {
         for (int i = 0; i < 9; i++) {
             if (inv.getItem(i).is(bucket)) return i;
+        }
+        return -1;
+    }
+
+    // 能当「水桶」用的桶：纯水桶优先，其次装着水生生物的桶
+    // （MobBucketItem 继承 BucketItem 且未覆盖 emptyContents，放出来同样是一个水源，
+    //  小动物随水落地，玩家自会照看；舀回时桶变回空桶，小动物留在原地）
+    private static final Item[] WATER_LIKE_BUCKETS = {
+        Items.WATER_BUCKET, Items.AXOLOTL_BUCKET, Items.TROPICAL_FISH_BUCKET,
+        Items.COD_BUCKET, Items.SALMON_BUCKET, Items.PUFFERFISH_BUCKET, Items.TADPOLE_BUCKET};
+
+    private int findWaterBucketSlot(Inventory inv) {
+        for (Item bucket : WATER_LIKE_BUCKETS) {
+            int slot = findBucketSlot(inv, bucket);
+            if (slot >= 0) return slot;
         }
         return -1;
     }
