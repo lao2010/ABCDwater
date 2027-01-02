@@ -66,8 +66,8 @@ jobs:
             '{name: ("ABCDwater " + $ver),
               version_number: $ver,
               changelog: $cl,
-              dependencies: [{project_id: "neoforge", dependency_type: "required"}],
               game_versions: [$gv],
+              loaders: ["neoforge"],
               release_channel: "beta",
               file_parts: [$fn]}' > modrinth_data.json
           echo "Uploading $(basename "$JAR") to Modrinth project $PID (MC $GV)..."
