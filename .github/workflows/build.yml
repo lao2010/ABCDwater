@@ -67,6 +67,7 @@ jobs:
               version_number: $ver,
               changelog: $cl,
               project_id: $pid,
+              dependencies: [],
               game_versions: [$gv],
               loaders: ["neoforge"],
               version_type: "beta",
