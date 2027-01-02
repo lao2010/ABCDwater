@@ -66,13 +66,21 @@ jobs:
             '{name: ("ABCDwater " + $ver),
               version_number: $ver,
               changelog: $cl,
+              project_id: $pid,
               game_versions: [$gv],
               loaders: ["neoforge"],
-              release_channel: "beta",
-              file_parts: [$fn]}' > modrinth_data.json
+              version_type: "beta",
+              featured: false,
+              file_parts: [$fn],
+              primary_file: $fn}' > modrinth_data.json
           echo "Uploading $(basename "$JAR") to Modrinth project $PID (MC $GV)..."
-          curl -sf -X POST "https://api.modrinth.com/v2/version" \
+          RESP=$(curl -s -w "\nHTTP:%{http_code}" -X POST "https://api.modrinth.com/v2/version" \
             -H "Authorization: $MODRINTH_TOKEN" \
             -F "data=@modrinth_data.json;type=application/json" \
-            -F "files=@$JAR" \
-          || { echo "::error::Modrinth 上传失败（检查 MODRINTH_TOKEN 与 modrinth_project_id）"; exit 1; }
+            -F "files=@$JAR")
+          if ! echo "$RESP" | tail -1 | grep -qE "HTTP:2"; then
+            echo "::error::Modrinth 上传失败，服务器返回："
+            echo "$RESP"
+            exit 1
+          fi
+          echo "Modrinth 上传成功 ✓"
